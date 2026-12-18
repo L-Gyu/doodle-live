@@ -3081,14 +3081,18 @@ function storageReport() {
     if (user) parts.push(strBytes(user));
     return makePacket(0x10, parts);
   }
-  function packetPublish(topic, payloadStr) {
-    return makePacket(0x30, [strBytes(topic), TE.encode(payloadStr)]);
+  /* QoS 1 발행(패킷 번호 포함). 브로커가 QoS 0만 받아도 그대로 전달된다 */
+  function packetPublish(topic, payloadStr, qos, pid) {
+    var parts = [strBytes(topic)];
+    if (qos === 1) parts.push(new Uint8Array([(pid >> 8) & 255, pid & 255]));
+    parts.push(TE.encode(payloadStr));
+    return makePacket(qos === 1 ? 0x32 : 0x30, parts);
   }
-  function packetSubscribe(topic, pid) {
+  function packetSubscribe(topic, pid, qos) {
     var tb = TE.encode(topic), o = new Uint8Array(2 + 2 + tb.length + 1);
     o[0] = (pid >> 8) & 255; o[1] = pid & 255;
     o[2] = (tb.length >> 8) & 255; o[3] = tb.length & 255;
-    o.set(tb, 4); o[4 + tb.length] = 0; // QoS 0
+    o.set(tb, 4); o[4 + tb.length] = qos === 1 ? 1 : 0; // 구독 QoS (브로커가 QoS0까지만 주면 그대로 QoS0로 온다)
     return makePacket(0x82, [o]);
   }
 
@@ -3108,6 +3112,7 @@ function storageReport() {
     this.ws = null; this.ready = false; this.buf = new Uint8Array(0);
     this.urlIdx = 0; this.cycleTries = 0; this.retryT = null; this.pingT = null; this.connT = null;
     this.clientId = 'doodl-' + role.charAt(0) + '-' + Math.random().toString(36).slice(2, 10);
+    this.pid = 0;
     this._try();
   }
   MqttTransport.prototype._setState = function (s) {
@@ -3179,7 +3184,7 @@ function storageReport() {
     if (type === 2) { // CONNACK
       if (body.length >= 2 && body[1] === 0) {
         this.ready = true; this.cycleTries = 0;
-        try { this.ws.send(packetSubscribe(this.topic, 1)); } catch (e) {}
+        try { this.ws.send(packetSubscribe(this.topic, 1, 1)); } catch (e) {}
         var self = this;
         clearInterval(this.pingT);
         this.pingT = setInterval(function () { if (self.ws && self.ready) { try { self.ws.send(new Uint8Array([0xC0, 0])); } catch (e) {} } }, 25000);
@@ -3193,8 +3198,12 @@ function storageReport() {
       if (tl + 2 > body.length) return;
       var t = TD.decode(body.subarray(2, 2 + tl));
       if (t !== this.topic) return;
-      var p = 2 + tl, qos = (header >> 1) & 3;
-      if (qos > 0) p += 2;
+      var p = 2 + tl, qos = (header >> 1) & 3, pid = 0;
+      if (qos > 0) {
+        if (p + 2 > body.length) return;
+        pid = (body[p] << 8) | body[p + 1]; p += 2;
+        if (qos === 1 && pid) { try { this.ws.send(new Uint8Array([0x40, 0x02, (pid >> 8) & 255, pid & 255])); } catch (e) {} }
+      }
       if (p > body.length) return;
       var msg; try { msg = JSON.parse(TD.decode(body.subarray(p))); } catch (e) { return; }
       if (msg && typeof msg === 'object') { try { this.onMsg(msg); } catch (e) {} }
@@ -3202,7 +3211,11 @@ function storageReport() {
   };
   MqttTransport.prototype.send = function (msg) {
     if (!this.ws || !this.ready) return false;
-    try { this.ws.send(packetPublish(this.topic, JSON.stringify(msg))); return true; } catch (e) { return false; }
+    try {
+      this.pid = (this.pid % 65535) + 1;
+      this.ws.send(packetPublish(this.topic, JSON.stringify(msg), 1, this.pid));
+      return true;
+    } catch (e) { return false; }
   };
   MqttTransport.prototype.stop = function () {
     this.stopped = true; clearTimeout(this.retryT); clearInterval(this.pingT); clearTimeout(this.connT);
@@ -3538,8 +3551,62 @@ function storageReport() {
   var VID = 'L' + Math.random().toString(36).slice(2, 8);
   var S = {
     room: room, vid: VID, applied: 0, latencies: [], errors: [], gotSync: false,
-    lastChangeAt: 0, pollViewers: 0, transports: {}, ok: false
+    lastChangeAt: 0, pollViewers: 0, transports: {}, ok: false,
+    acksSent: 0, wantSent: 0, wantIds: [], recovered: 0, faultsDropped: 0
   };
+  var faults = { dropAdd: {} };
+  var WANT_COOLDOWN_MS = 1500, WANT_MAX_TRIES = 5;
+  var want = { pending: new Set(), tries: new Map(), lastSent: new Map(), timer: null };
+  function resetWant(id) {
+    want.pending.delete(id); want.tries.delete(id); want.lastSent.delete(id);
+  }
+  function hasCharId(id) {
+    for (var i = 0; i < A.chars.length; i++) if (A.chars[i].id === id) return true;
+    return false;
+  }
+  function sendAck(id) {
+    if (!id) return;
+    S.acksSent++;
+    if (net) net.send({ v: 1, from: 'display', mid: mkMid(), op: 'ack', id: id, vid: VID, ts: Date.now() });
+  }
+  /* sync에서 빠진 id를 want로 다시 달라고 한다 — 1.5초 간격, id마다 최대 5번 */
+  function flushWant() {
+    clearTimeout(want.timer); want.timer = null;
+    if (!net || !net.hasOn()) return;
+    var now = Date.now(), ask = [], nextIn = Infinity;
+    var done = [];
+    want.pending.forEach(function (id) {
+      if (hasCharId(id) || pending.has(id)) { done.push(id); return; }
+      var tries = want.tries.get(id) || 0;
+      if (tries >= WANT_MAX_TRIES) { done.push(id); return; }
+      var wait = (want.lastSent.get(id) || 0) + WANT_COOLDOWN_MS - now;
+      if (wait <= 0) ask.push(id);
+      else if (wait < nextIn) nextIn = wait;
+    });
+    done.forEach(function (id) { want.pending.delete(id); });
+    if (ask.length) {
+      ask.forEach(function (id) {
+        want.lastSent.set(id, now);
+        want.tries.set(id, (want.tries.get(id) || 0) + 1);
+      });
+      S.wantSent++;
+      S.wantIds = ask.slice();
+      net.send({ v: 1, from: 'display', mid: mkMid(), op: 'want', vid: VID, ids: ask, ts: Date.now() });
+      nextIn = WANT_COOLDOWN_MS;
+    }
+    if (want.pending.size) want.timer = setTimeout(flushWant, Math.max(60, Math.min(nextIn === Infinity ? WANT_COOLDOWN_MS : nextIn, WANT_COOLDOWN_MS)));
+  }
+  function wantIds(ids) {
+    if (!ids || !ids.length) return;
+    var added = false;
+    for (var i = 0; i < ids.length; i++) {
+      var id = ids[i]; if (!id) continue;
+      if (hasCharId(id) || pending.has(id)) continue;
+      if ((want.tries.get(id) || 0) >= WANT_MAX_TRIES) continue;
+      if (!want.pending.has(id)) { want.pending.add(id); added = true; }
+    }
+    if (added) { clearTimeout(want.timer); want.timer = null; flushWant(); }
+  }
   var seen = new Map();
   function isNew(mid) {
     if (!mid) return true;
@@ -3671,6 +3738,8 @@ function storageReport() {
         if (lat >= 0 && lat < 60000) { S.latencies.push(lat); if (S.latencies.length > 60) S.latencies.shift(); }
       }
       S.lastChangeAt = Date.now();
+      resetWant(clip.id);
+      sendAck(clip.id);            // 조작 화면에 "받았다"고 알려 준다
       paint();
       return true;
     } catch (e) {
@@ -3698,10 +3767,11 @@ function storageReport() {
   async function applyMsg(m) {
     if (m.op === 'add') {
       if (!m.id || !m.png) return;
+      if (faults.dropAdd[m.id] > 0) { faults.dropAdd[m.id]--; S.faultsDropped++; return; }   // 시험용: 브로커가 삼킨 것처럼
       var ex = null;
       for (var i = 0; i < A.chars.length; i++) if (A.chars[i].id === m.id) { ex = A.chars[i]; break; }
       if (ex) {
-        if (ex.png === m.png) return;
+        if (ex.png === m.png) { resetWant(m.id); if (!pending.has(m.id)) sendAck(m.id); return; }
         try { window.removeChar(ex); } catch (e) { A.chars.splice(A.chars.indexOf(ex), 1); }
       }
       await addClip(m);
@@ -3712,14 +3782,22 @@ function storageReport() {
         try { window.removeChar(ch); } catch (e) { var k = A.chars.indexOf(ch); if (k >= 0) A.chars.splice(k, 1); }
         S.lastChangeAt = Date.now();
       }
+      resetWant(m.id);
       paint();
     } else if (m.op === 'clear') {
       dropMissing([]);
+      want.pending.clear(); want.tries.clear(); want.lastSent.clear();
       S.gotSync = true;
     } else if (m.op === 'bg') {
       setBg(m.bg); paint();
     } else if (m.op === 'sync') {
-      dropMissing(Array.isArray(m.ids) ? m.ids : []);
+      var ids = Array.isArray(m.ids) ? m.ids.slice() : [];
+      dropMissing(ids);
+      // 이제 목록에 없는 id는 다시 달라고 하지 않는다
+      var gone = [];
+      want.pending.forEach(function (id) { if (ids.indexOf(id) < 0) gone.push(id); });
+      gone.forEach(function (id) { resetWant(id); });
+      wantIds(ids);                 // 아직 없는 id는 즉시 want로 다시 요청
       setBg(m.bg);
       S.gotSync = true;
       paint();
@@ -3786,9 +3864,12 @@ function storageReport() {
         room: S.room, vid: VID, ok: S.ok, connected: !!(net && net.hasOn()),
         transports: Object.assign({}, S.transports), applied: S.applied, chars: A.chars.length,
         bg: A.bg, latencies: S.latencies.slice(), errors: S.errors.slice(), gotSync: S.gotSync,
-        stage: A.stageSize(), page: 'display'
+        stage: A.stageSize(), page: 'display',
+        acksSent: S.acksSent, wantSent: S.wantSent, wantIds: S.wantIds.slice(), wantPending: want.pending.size,
+        faultsDropped: S.faultsDropped
       };
     },
+    dropAdd: function (id, n) { faults.dropAdd[id] = n == null ? 1 : n; },
     requestState: requestState,
     reload: function () { location.reload(); },
     stop: function () { if (net) net.stop(); }

@@ -3074,14 +3074,18 @@ function storageReport() {
     if (user) parts.push(strBytes(user));
     return makePacket(0x10, parts);
   }
-  function packetPublish(topic, payloadStr) {
-    return makePacket(0x30, [strBytes(topic), TE.encode(payloadStr)]);
+  /* QoS 1 발행(패킷 번호 포함). 브로커가 QoS 0만 받아도 그대로 전달된다 */
+  function packetPublish(topic, payloadStr, qos, pid) {
+    var parts = [strBytes(topic)];
+    if (qos === 1) parts.push(new Uint8Array([(pid >> 8) & 255, pid & 255]));
+    parts.push(TE.encode(payloadStr));
+    return makePacket(qos === 1 ? 0x32 : 0x30, parts);
   }
-  function packetSubscribe(topic, pid) {
+  function packetSubscribe(topic, pid, qos) {
     var tb = TE.encode(topic), o = new Uint8Array(2 + 2 + tb.length + 1);
     o[0] = (pid >> 8) & 255; o[1] = pid & 255;
     o[2] = (tb.length >> 8) & 255; o[3] = tb.length & 255;
-    o.set(tb, 4); o[4 + tb.length] = 0; // QoS 0
+    o.set(tb, 4); o[4 + tb.length] = qos === 1 ? 1 : 0; // 구독 QoS (브로커가 QoS0까지만 주면 그대로 QoS0로 온다)
     return makePacket(0x82, [o]);
   }
 
@@ -3101,6 +3105,7 @@ function storageReport() {
     this.ws = null; this.ready = false; this.buf = new Uint8Array(0);
     this.urlIdx = 0; this.cycleTries = 0; this.retryT = null; this.pingT = null; this.connT = null;
     this.clientId = 'doodl-' + role.charAt(0) + '-' + Math.random().toString(36).slice(2, 10);
+    this.pid = 0;
     this._try();
   }
   MqttTransport.prototype._setState = function (s) {
@@ -3172,7 +3177,7 @@ function storageReport() {
     if (type === 2) { // CONNACK
       if (body.length >= 2 && body[1] === 0) {
         this.ready = true; this.cycleTries = 0;
-        try { this.ws.send(packetSubscribe(this.topic, 1)); } catch (e) {}
+        try { this.ws.send(packetSubscribe(this.topic, 1, 1)); } catch (e) {}
         var self = this;
         clearInterval(this.pingT);
         this.pingT = setInterval(function () { if (self.ws && self.ready) { try { self.ws.send(new Uint8Array([0xC0, 0])); } catch (e) {} } }, 25000);
@@ -3186,8 +3191,12 @@ function storageReport() {
       if (tl + 2 > body.length) return;
       var t = TD.decode(body.subarray(2, 2 + tl));
       if (t !== this.topic) return;
-      var p = 2 + tl, qos = (header >> 1) & 3;
-      if (qos > 0) p += 2;
+      var p = 2 + tl, qos = (header >> 1) & 3, pid = 0;
+      if (qos > 0) {
+        if (p + 2 > body.length) return;
+        pid = (body[p] << 8) | body[p + 1]; p += 2;
+        if (qos === 1 && pid) { try { this.ws.send(new Uint8Array([0x40, 0x02, (pid >> 8) & 255, pid & 255])); } catch (e) {} }
+      }
       if (p > body.length) return;
       var msg; try { msg = JSON.parse(TD.decode(body.subarray(p))); } catch (e) { return; }
       if (msg && typeof msg === 'object') { try { this.onMsg(msg); } catch (e) {} }
@@ -3195,7 +3204,11 @@ function storageReport() {
   };
   MqttTransport.prototype.send = function (msg) {
     if (!this.ws || !this.ready) return false;
-    try { this.ws.send(packetPublish(this.topic, JSON.stringify(msg))); return true; } catch (e) { return false; }
+    try {
+      this.pid = (this.pid % 65535) + 1;
+      this.ws.send(packetPublish(this.topic, JSON.stringify(msg), 1, this.pid));
+      return true;
+    } catch (e) { return false; }
   };
   MqttTransport.prototype.stop = function () {
     this.stopped = true; clearTimeout(this.retryT); clearInterval(this.pingT); clearTimeout(this.connT);
@@ -3459,6 +3472,16 @@ function storageReport() {
 /* ══════════════════════════════════════════════════════════════════════════════
    조작 페이지(index.html) — 살아난 친구와 배경을 전시 화면(live.html)으로 보낸다.
    방코드: 전시 화면에 크게 뜬 5자리 숫자를 오른쪽 위 📺 를 눌러 한 번 넣으면 저장된다.
+
+   ● 전시 화면과 연결되면(viewers > 0) 살아난 친구는 전시 화면으로 넘어가고
+     이 화면의 무대에서는 빠진다(깔끔하게 다음 그림을 그릴 수 있게).
+     아직 연결 전(단독)이면 기존처럼 이 화면 무대에서 친구들이 뛰어논다.
+   ● 보낸 친구는 "TV에 있는 친구" 목록(sent)으로 남아
+       - 삭제 목록(🗑)에서 하나씩 지우거나 전부 지울 수 있고
+       - 전시 화면이 새로고침되거나 패킷이 사라지면 want를 받아 곧바로 다시 보낸다.
+   ● 그림은 긴 변 460px 이하 · 데이터 URI 45,000자 이하로만 보낸다(브로커가 삼키지 않게).
+   ● 보낸 add는 전시 화면의 ack를 받을 때까지 1.6초 간격 최대 3번 보내고,
+     그래도 안 되면 sync를 보내 전시 화면이 want로 다시 달라고 하게 한다.
    ══════════════════════════════════════════════════════════════════════════════ */
 (function () {
   'use strict';
@@ -3466,11 +3489,15 @@ function storageReport() {
   var D = window.__DoodleNet;
   if (!A || !D) return;
 
-  var LS_ROOM = 'doodle_room_v1', LS_ZONE = 'doodle_zone_v1';
+  var LS_ROOM = 'doodle_room_v1', LS_ZONE = 'doodle_zone_v1', LS_SENT = 'doodle_sent_v1';
+  var ACK_TIMEOUT_MS = 1600, ACK_MAX_TRIES = 3, SENT_MAX = 12;
+
   var S = {
     room: '', viewers: 0, sent: 0, errors: [], pollViewers: 0,
     transports: {}, connected: false, online: (location.protocol === 'http:' || location.protocol === 'https:'),
-    zone: 'auto'
+    zone: 'auto',
+    addsSent: 0, addRetries: 0, acksGot: 0, ackExhausted: 0, wantAnswered: 0, syncsSent: 0,
+    faultsDropped: 0, migrated: 0
   };
   var vids = new Map();
   var outbox = [];
@@ -3479,6 +3506,7 @@ function storageReport() {
   var session = Math.random().toString(36).slice(2, 8);
   var seq = 0;
   function mkMid() { return 'c-' + Date.now().toString(36) + '-' + (seq++).toString(36) + '-' + session; }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
   var seen = new Map();
   function isNew(mid) {
@@ -3489,13 +3517,42 @@ function storageReport() {
     return true;
   }
 
+  /* ── TV로 넘어간 친구들(id → {id, png, w, h, zone, ts}) ── */
+  var sent = new Map();
+  function loadSent() {
+    try {
+      var raw = D.lsGet(LS_SENT); if (!raw) return;
+      var arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return;
+      arr.forEach(function (r) {
+        if (r && r.id && r.png) sent.set(r.id, { id: r.id, png: r.png, w: r.w, h: r.h, zone: r.zone || 'auto', ts: r.ts || Date.now() });
+      });
+    } catch (e) {}
+    // 같은 id가 혹시 무대(local)에도 있으면 무대 쪽을 남긴다
+    sent.forEach(function (r, id) { if (A.chars.some(function (c) { return c.id === id; })) sent.delete(id); });
+  }
+  function saveSent() {
+    try {
+      var arr = [];
+      sent.forEach(function (r) { arr.push({ id: r.id, png: r.png, w: r.w, h: r.h, zone: r.zone, ts: r.ts }); });
+      D.lsSet(LS_SENT, JSON.stringify(arr));
+    } catch (e) {}
+  }
+  function allIds() {
+    var ids = [];
+    sent.forEach(function (r) { ids.push(r.id); });
+    for (var i = 0; i < A.chars.length; i++) if (ids.indexOf(A.chars[i].id) < 0) ids.push(A.chars[i].id);
+    return ids;
+  }
+
   /* ── 도착 위치 (왼쪽/가운데/오른쪽/랜덤) ── */
   var zone = D.lsGet(LS_ZONE) || 'auto';
   if (['left', 'center', 'right', 'auto'].indexOf(zone) < 0) zone = 'auto';
   S.zone = zone;
 
-  /* ── 그림을 보낼 크기로 줄이기: 긴 변 640px, 17만 자 이하 (비율 그대로) ── */
-  var MAX_SIDE = 640, MAX_CHARS = 175000;
+  /* ── 그림을 보낼 크기로 줄이기: 긴 변 460px, 45,000자 이하 (비율 그대로, WebP 우선) ── */
+  var MAX_SIDE = 460, MAX_CHARS = 45000;
+  var SCALE_STEPS = [460, 400, 340, 280, 220, 170, 130];
   var wireCache = new Map();
   var WEBP_OK = (function () {
     try { var c = document.createElement('canvas'); c.width = c.height = 1; return c.toDataURL('image/webp').indexOf('data:image/webp') === 0; }
@@ -3511,22 +3568,25 @@ function storageReport() {
     var iw = img.naturalWidth || img.width, ih = img.naturalHeight || img.height;
     var big = Math.max(iw, ih);
     if (big <= MAX_SIDE && png.length <= MAX_CHARS) return { png: png, w: iw, h: ih, scaled: false };
-    var steps = [MAX_SIDE, 512, 420, 340, 280], best = null;
-    for (var i = 0; i < steps.length; i++) {
-      var k = Math.min(1, steps[i] / big);
+    var best = null;
+    for (var i = 0; i < SCALE_STEPS.length; i++) {
+      var k = Math.min(1, SCALE_STEPS[i] / big);
       var cw = Math.max(1, Math.round(iw * k)), chh = Math.max(1, Math.round(ih * k));
       var cv = document.createElement('canvas'); cv.width = cw; cv.height = chh;
       var c = cv.getContext('2d'); c.imageSmoothingEnabled = true; c.imageSmoothingQuality = 'high';
       c.drawImage(img, 0, 0, cw, chh);
-      var p = cv.toDataURL('image/png');
-      if (!best || p.length < best.png.length) best = { png: p, w: cw, h: chh, scaled: true };
-      if (p.length <= MAX_CHARS) return { png: p, w: cw, h: chh, scaled: true };
+      var cands = [];
       if (WEBP_OK) {
-        var wp = cv.toDataURL('image/webp', 0.9);
-        if (wp.indexOf('data:image/webp') === 0) {
-          if (wp.length < best.png.length) best = { png: wp, w: cw, h: chh, scaled: true };
-          if (wp.length <= MAX_CHARS) return { png: wp, w: cw, h: chh, scaled: true };
-        }
+        [0.86, 0.72, 0.55].forEach(function (q) {
+          var wp = cv.toDataURL('image/webp', q);
+          if (wp.indexOf('data:image/webp') === 0) cands.push(wp);
+        });
+      }
+      cands.push(cv.toDataURL('image/png'));
+      for (var j = 0; j < cands.length; j++) {
+        var p = cands[j];
+        if (!best || p.length < best.png.length) best = { png: p, w: cw, h: chh, scaled: true };
+        if (p.length <= MAX_CHARS) return { png: p, w: cw, h: chh, scaled: true };
       }
     }
     return best;
@@ -3538,6 +3598,11 @@ function storageReport() {
     var rec = { srcLen: ch.png.length, png: r.png, w: r.w, h: r.h, scaled: r.scaled, origW: ch.w, origH: ch.h };
     wireCache.set(ch.id, rec);
     return rec;
+  }
+  function wireRec(ch) {
+    return wireFor(ch).then(function (w) {
+      return { id: ch.id, png: w.png, w: w.w, h: w.h, zone: zone, ts: Date.now() };
+    });
   }
 
   /* ── 화면의 연결 표시(pill) + 방코드 창 ── */
@@ -3588,6 +3653,7 @@ function storageReport() {
     for (var k in S.transports) if (S.transports[k] === 'connecting') return '연결 중…';
     return S.room ? '전시 끊김' : '전시 연결';
   }
+  var wasLinked = false;
   function paint() {
     var live = 0, now = Date.now();
     vids.forEach(function (t, k) { if (now - t > 12000) vids.delete(k); else live++; });
@@ -3601,17 +3667,28 @@ function storageReport() {
     else pill.classList.add('off');
     pill.querySelector('span').textContent = pillText();
     paintStatusText();
+    if (S.viewers > 0 && !wasLinked && A.ready) {
+      wasLinked = true;
+      lastFullAt = 0;
+      requestFullState();          // 연결되는 순간, 무대에 있던 친구들도 TV로 넘어간다
+    } else if (S.viewers <= 0) wasLinked = false;
   }
   setInterval(paint, 1000);
 
   /* ── 보내기 ── */
+  var faults = { dropAdd: {}, dropAddNext: 0, noPeriodicSync: false };
   function rawSend(msg) {
-    if (!net) return;
+    if (!net) return 0;
+    if (msg && msg.op === 'add') {
+      if (faults.dropAdd[msg.id] > 0) { faults.dropAdd[msg.id]--; S.faultsDropped++; return 1; }
+      if (faults.dropAddNext > 0) { faults.dropAddNext--; S.faultsDropped++; return 1; }   // 시험용: 브로커가 삼킨 것처럼
+    }
     var n = net.send(msg);
-    if (n > 0) { S.sent++; return; }
-    if (msg.op === 'want' || msg.op === 'livehi' || msg.op === 'who') return;
+    if (n > 0) { S.sent++; return n; }
+    if (msg.op === 'want' || msg.op === 'livehi' || msg.op === 'who' || msg.op === 'add') return 0;
     outbox.push(msg);
     if (outbox.length > 80) outbox.shift();
+    return 0;
   }
   function flushOutbox() {
     if (!net) return;
@@ -3628,15 +3705,6 @@ function storageReport() {
     return q;
   }
   function baseMsg(op) { return { v: 1, from: 'control', mid: mkMid(), op: op, ts: Date.now() }; }
-
-  function queueAdd(ch) {
-    return enqueue(async function () {
-      var w = await wireFor(ch);
-      var m = baseMsg('add');
-      m.id = ch.id; m.png = w.png; m.zone = zone; m.ts = Date.now();
-      rawSend(m);
-    });
-  }
   function queueOp(op, extra) {
     return enqueue(function () {
       var m = baseMsg(op); if (extra) for (var k in extra) m[k] = extra[k];
@@ -3644,30 +3712,140 @@ function storageReport() {
     });
   }
 
-  function sendFullStateNow() {
-    var clips = [];
-    var chain = Promise.resolve();
-    A.chars.forEach(function (ch) {
-      chain = chain.then(async function () {
-        var w = await wireFor(ch);
-        clips.push({ id: ch.id, png: w.png });
-        var m = baseMsg('add');
-        m.id = ch.id; m.png = w.png; m.zone = zone; m.ts = Date.now();
-        rawSend(m);
-      });
-    });
-    return chain.then(function () {
-      var sm = baseMsg('sync');
-      sm.ids = A.chars.map(function (c) { return c.id; });
-      sm.bg = A.bg; sm.ts = Date.now();
-      rawSend(sm);
-      if (net) {
-        var poll = net.transports.poll;
-        if (poll && poll.state === 'on') poll.hello(clips, A.bg);
+  /* ── add 보내기 + ack 확인(안 오면 1.6초 뒤 최대 3번까지) ── */
+  var ackPending = new Map();
+  function cancelAck(id) {
+    var p = ackPending.get(id);
+    if (p) { clearTimeout(p.timer); ackPending.delete(id); }
+  }
+  function clearAcks() {
+    ackPending.forEach(function (p) { clearTimeout(p.timer); });
+    ackPending.clear();
+  }
+  function sendAddNow(rec) {
+    if (!rec || !rec.png) return 0;
+    var m = baseMsg('add');
+    m.id = rec.id; m.png = rec.png; m.zone = rec.zone || zone; m.ts = Date.now();
+    rec.sentAt = Date.now();
+    var n = rawSend(m);
+    S.addsSent++;
+    if (n > 0 && S.viewers > 0) armAck(rec.id, rec);
+    return n;
+  }
+  function armAck(id, rec) {
+    if (S.viewers <= 0) return;
+    var p = ackPending.get(id);
+    if (!p) { p = { tries: 0, timer: null }; ackPending.set(id, p); }
+    clearTimeout(p.timer); p.timer = null;
+    p.tries++;
+    if (p.tries >= ACK_MAX_TRIES) {
+      // 마지막 시도까지 보냈다 — 응답이 없으면 sync로 넘겨 전시 화면이 want로 다시 달라고 하게 한다
+      p.timer = setTimeout(function () {
+        var cur = ackPending.get(id);
+        if (!cur || cur !== p) return;
+        ackPending.delete(id);
+        S.ackExhausted++;
+        if (S.viewers > 0) enqueue(function () { if (S.viewers > 0) sendSyncOnly(); });
+      }, ACK_TIMEOUT_MS);
+      return;
+    }
+    p.timer = setTimeout(function () {
+      var cur = ackPending.get(id);
+      if (!cur || cur !== p) return;
+      if (S.viewers <= 0) { ackPending.delete(id); return; }
+      var r = sent.get(id) || rec;
+      if (!r || !r.png) { ackPending.delete(id); return; }
+      S.addRetries++;
+      sendAddNow(r);               // fresh mid로 다시 보내고 armAck가 tries를 올린다
+    }, ACK_TIMEOUT_MS);
+  }
+  function ackDone(id) {
+    S.acksGot++;
+    var p = ackPending.get(id);
+    if (p) { clearTimeout(p.timer); ackPending.delete(id); }
+    var rec = sent.get(id);
+    if (rec) rec.ackedAt = Date.now();
+  }
+
+  function mkSyncMsg() {
+    var sm = baseMsg('sync');
+    sm.ids = allIds(); sm.bg = A.bg; sm.ts = Date.now();
+    return sm;
+  }
+  function sendSyncOnly() { rawSend(mkSyncMsg()); S.syncsSent++; }
+
+  /* ── 무대의 친구를 TV로 옮긴다(무대에서는 빼고 sent에 남긴다) ── */
+  function removeLocalOnly(ch) {
+    var i = A.chars.indexOf(ch);
+    if (i >= 0) A.chars.splice(i, 1);
+  }
+  function trimSent() {
+    while (sent.size > SENT_MAX) {
+      var first = sent.keys().next().value;
+      if (first === undefined) break;
+      sent.delete(first); cancelAck(first); wireCache.delete(first);
+      var dm = baseMsg('del'); dm.id = first; dm.ts = Date.now(); rawSend(dm);
+    }
+    saveSent();
+  }
+  async function moveOneToDisplay(ch) {
+    var rec = await wireRec(ch);
+    sent.set(rec.id, rec);
+    removeLocalOnly(ch);
+    return rec;
+  }
+  async function moveLocalsToDisplay() {
+    var locals = A.chars.slice();
+    if (!locals.length) return 0;
+    var recs = [];
+    for (var i = 0; i < locals.length; i++) recs.push(await moveOneToDisplay(locals[i]));
+    S.migrated += recs.length;
+    try { A.saveChars(); } catch (e) {}
+    saveSent(); trimSent();
+    for (var j = 0; j < recs.length; j++) sendAddNow(recs[j]);
+    try { A.renderDeleteList(); } catch (e) {}
+    if (window.showHint) window.showHint('📺 TV로 놀러 갔어요!', 2000);
+    return recs.length;
+  }
+
+  var lastFullAt = 0;
+  async function sendFullStateNow() {
+    if (Date.now() - lastFullAt < 500) return;
+    lastFullAt = Date.now();
+    if (S.viewers > 0 && A.chars.length) await moveLocalsToDisplay();
+    var recs = []; sent.forEach(function (r) { recs.push(r); });
+    for (var i = 0; i < recs.length; i++) {
+      sendAddNow(recs[i]);
+      if (i < recs.length - 1) await sleep(20);
+    }
+    sendSyncOnly();
+    if (net) {
+      var poll = net.transports.poll;
+      if (poll && poll.state === 'on') {
+        var clips = recs.map(function (r) { return { id: r.id, png: r.png }; });
+        for (var j = 0; j < A.chars.length; j++) {
+          var w = await wireFor(A.chars[j]);
+          clips.push({ id: A.chars[j].id, png: w.png });
+        }
+        poll.hello(clips, A.bg);
+      }
+    }
+  }
+  function requestFullState() { return enqueue(sendFullStateNow); }
+  function resendIds(ids) {
+    return enqueue(async function () {
+      for (var i = 0; i < ids.length; i++) {
+        var id = ids[i]; if (!id) continue;
+        var rec = sent.get(id);
+        if (!rec) {
+          for (var j = 0; j < A.chars.length; j++) if (A.chars[j].id === id) { rec = await wireRec(A.chars[j]); break; }
+        }
+        if (!rec) continue;
+        S.wantAnswered++;
+        sendAddNow(rec);
       }
     });
   }
-  function requestFullState() { return enqueue(sendFullStateNow); }
   function sendWho() {
     if (!net) return;
     var m = baseMsg('who'); net.send(m);
@@ -3681,7 +3859,10 @@ function storageReport() {
       vids.set(m.vid || 'v', Date.now());
       paint();
     } else if (m.op === 'want') {
-      requestFullState();
+      if (Array.isArray(m.ids) && m.ids.length) resendIds(m.ids);
+      else requestFullState();
+    } else if (m.op === 'ack') {
+      if (m.id) ackDone(m.id);
     }
   }
   function onViewers(n) { S.pollViewers = n; paint(); }
@@ -3699,11 +3880,12 @@ function storageReport() {
   function stopNet() {
     if (net) { try { net.stop(); } catch (e) {} net = null; }
     outbox.length = 0; vids.clear(); S.pollViewers = 0;
+    clearAcks();
   }
   function connectRoom(code) {
     stopNet();
     S.room = D.normCode(code) || '';
-    S.transports = {}; S.connected = false;
+    S.transports = {}; S.connected = false; wasLinked = false;
     if (S.room) {
       net = D.create('control', S.room, { onMsg: onMsg, onState: onState, onViewers: onViewers });
       S.transports = net.snapshot();
@@ -3778,21 +3960,92 @@ function storageReport() {
   var bring = async function () {
     var before = A.chars.map(function (c) { return c.id; });
     var ok = await origBring.apply(this, arguments);
-    if (ok) {
-      for (var i = 0; i < before.length; i++) if (!A.chars.some(function (c) { return c.id === before[i]; }))
-        queueOp('del', { id: before[i] });
-      for (var j = 0; j < A.chars.length; j++) if (before.indexOf(A.chars[j].id) < 0) queueAdd(A.chars[j]);
-    }
+    if (!ok) return ok;
+    await enqueue(async function () {
+      // 최대 마릿수 때문에 엔진이 가장 오래된 친구를 내보냈으면 TV에서도 지운다
+      for (var i = 0; i < before.length; i++) {
+        if (!A.chars.some(function (c) { return c.id === before[i]; }) && sent.has(before[i])) {
+          sent.delete(before[i]); cancelAck(before[i]); wireCache.delete(before[i]); saveSent();
+          var dm = baseMsg('del'); dm.id = before[i]; dm.ts = Date.now(); rawSend(dm);
+        }
+      }
+      var added = A.chars.filter(function (c) { return before.indexOf(c.id) < 0; });
+      if (!added.length) return;
+      if (S.viewers > 0) {
+        // 연결된 상태: 살아난 친구는 곧바로 TV로 넘어가고 무대는 비운다
+        for (var j = 0; j < added.length; j++) {
+          var rec = await moveOneToDisplay(added[j]);
+          sent.set(rec.id, rec);
+          S.migrated++;
+          saveSent(); trimSent();
+          sendAddNow(rec);
+        }
+        try { A.saveChars(); } catch (e) {}
+        try { A.renderDeleteList(); } catch (e) {}
+        if (window.showHint) window.showHint('📺 TV로 놀러 갔어요!', 2000);
+        return;
+      }
+      // 단독(연결 전): 무대에 남는다. TV가 켜져 연결되면 그때 한꺼번에 넘어간다
+      try { A.renderDeleteList(); } catch (e) {}
+    });
     return ok;
   };
   A.bringAlive = bring; window.bringAlive = bring;
+
+  var origRenderDelete = window.renderDeleteList;
+  function renderDeleteListAll() {
+    try { if (typeof origRenderDelete === 'function') origRenderDelete.apply(this, arguments); } catch (e) {}
+    var box = document.getElementById('delList'); if (!box) return;
+    var sub = document.getElementById('delSub');
+    var nSent = 0;
+    sent.forEach(function (rec) {
+      if (A.chars.some(function (c) { return c.id === rec.id; })) return;
+      nSent++;
+      var b = document.createElement('button');
+      b.className = 'delItem delSent';
+      b.setAttribute('aria-label', '이 친구 지우기 (TV)');
+      b.setAttribute('data-id', rec.id);
+      b.title = 'TV에 있는 친구';
+      var im = document.createElement('img'); im.src = rec.png; im.alt = '';
+      var x = document.createElement('span'); x.className = 'x'; x.textContent = '✕';
+      b.appendChild(im); b.appendChild(x);
+      b.addEventListener('click', function () { removeRemote(rec.id); });
+      box.appendChild(b);
+    });
+    var n = A.chars.length + nSent;
+    if (sub) sub.textContent = n ? (n + '명 — 지울 친구를 콕 눌러 봐.' + (nSent ? ' (TV ' + nSent + '명)' : '')) : '지울 친구가 없어.';
+    if (!n && !box.querySelector('.delEmpty')) {
+      var p = document.createElement('p'); p.className = 'delEmpty'; p.textContent = '아직 만든 친구가 없어.'; box.appendChild(p);
+    } else if (n) {
+      var e = box.querySelector('.delEmpty'); if (e) e.remove();
+    }
+  }
+  window.renderDeleteList = renderDeleteListAll;
+  try { A.renderDeleteList = renderDeleteListAll; } catch (e) {}
+
+  function removeRemote(id) {
+    if (!sent.has(id)) return;
+    sent.delete(id); saveSent(); cancelAck(id); wireCache.delete(id);
+    queueOp('del', { id: id });
+    renderDeleteListAll();
+    if (window.showHint) window.showHint('TV에서도 지웠어요', 1300);
+  }
 
   var origRemove = window.removeChar;
   if (typeof origRemove === 'function') {
     var rm = function (ch) {
       var id = ch && ch.id;
+      if (id && sent.has(id) && !A.chars.some(function (c) { return c.id === id; })) {
+        removeRemote(id);
+        return;
+      }
       var r = origRemove.apply(this, arguments);
-      if (id) { wireCache.delete(id); queueOp('del', { id: id }); }
+      if (id) {
+        if (sent.has(id)) { sent.delete(id); saveSent(); }
+        cancelAck(id);
+        wireCache.delete(id);
+        queueOp('del', { id: id });
+      }
       return r;
     };
     window.removeChar = rm; A.removeChar = rm;
@@ -3800,9 +4053,10 @@ function storageReport() {
   var origClear = window.clearEverything;
   if (typeof origClear === 'function') {
     var cl = function () {
+      sent.clear(); saveSent(); clearAcks(); wireCache.clear();
       var r = origClear.apply(this, arguments);
-      wireCache.clear();
       queueOp('clear');
+      renderDeleteListAll();
       return r;
     };
     window.clearEverything = cl; A.clearEverything = cl;
@@ -3817,8 +4071,15 @@ function storageReport() {
     window.setBackground = sb; A.setBackground = sb;
   }
 
+  /* ── 가끔 sync를 보내 전시 화면과 목록을 맞춘다 (사라진 패킷·놓친 삭제도 저절로 낫는다) ── */
+  setInterval(function () {
+    if (S.viewers > 0 && A.ready && !faults.noPeriodicSync) enqueue(function () { if (S.viewers > 0) sendSyncOnly(); });
+  }, 7000);
+
   /* ── 시작: 저장된 방코드가 있으면 자동 연결 ── */
   function boot() {
+    loadSent();
+    try { A.renderDeleteList(); } catch (e) {}
     var saved = D.normCode(D.lsGet(LS_ROOM));
     paint();
     if (saved) { connectRoom(saved); if (!A.ready) waitReady(); }
@@ -3832,11 +4093,21 @@ function storageReport() {
       return {
         room: S.room, connected: S.connected, viewers: S.viewers, sent: S.sent,
         transports: Object.assign({}, S.transports), zone: zone, online: S.online,
-        errors: S.errors.slice(), pill: pill.textContent, outbox: outbox.length
+        errors: S.errors.slice(), pill: pill.textContent, outbox: outbox.length,
+        sentCount: sent.size, sentIds: Array.from(sent.keys()), localCount: A.chars.length,
+        addsSent: S.addsSent, addRetries: S.addRetries, acksGot: S.acksGot, ackExhausted: S.ackExhausted,
+        ackPending: ackPending.size, wantAnswered: S.wantAnswered, syncsSent: S.syncsSent,
+        migrated: S.migrated, faultsDropped: S.faultsDropped
       };
     },
     setRoom: connectRoom, openRoom: openRoom, closeRoom: closeRoom,
-    setZone: setZone, send: rawSend, pill: pill, comp: { maxSide: MAX_SIDE, maxChars: MAX_CHARS }
+    setZone: setZone, send: rawSend, pill: pill, comp: { maxSide: MAX_SIDE, maxChars: MAX_CHARS },
+    resync: function () { lastFullAt = 0; return requestFullState(); },
+    sendSync: function () { return enqueue(sendSyncOnly); },
+    dropAdd: function (id, n) { faults.dropAdd[id] = n == null ? 1 : n; },
+    dropAddNext: function (n) { faults.dropAddNext = n == null ? 1 : n; },
+    periodicSync: function (on) { faults.noPeriodicSync = !on; },
+    deleteSent: removeRemote
   };
 })();
 
