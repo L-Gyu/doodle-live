@@ -456,6 +456,25 @@ body.mode-play #btnBig:active{transform:translateY(3px);box-shadow:0 1px 0 #D950
   </div>
 </div>
 
+<script id="draw-palm-guard">
+/* 손바닥/둘째 손가락 가드 — 엔진 스크립트보다 먼저 window capture에 등록해
+   엔진의 pointerdown(핀치 시작·획 취소)보다 앞서 막을 수 있게 한다.
+   실제 판단은 뒤에 실행되는 doodle-draw-patch(window.__drawGuard)가 한다. */
+(function () {
+  'use strict';
+  window.addEventListener('pointerdown', function (e) {
+    var g = window.__drawGuard;
+    if (!g) return;
+    var ignore = false;
+    try { ignore = !!g.onDown(e); } catch (err) { ignore = false; }
+    if (ignore) {
+      try { e.preventDefault(); } catch (err) {}
+      try { e.stopImmediatePropagation(); } catch (err) {}
+    }
+  }, true);
+})();
+
+</script>
 <script>
 'use strict';
 /* ================================================================================
@@ -3818,6 +3837,126 @@ function storageReport() {
     },
     setRoom: connectRoom, openRoom: openRoom, closeRoom: closeRoom,
     setZone: setZone, send: rawSend, pill: pill, comp: { maxSide: MAX_SIDE, maxChars: MAX_CHARS }
+  };
+})();
+
+</script>
+<script id="doodle-draw-patch">
+/* ══════════════════════════════════════════════════════════════════════════════
+   손가락 그리기 보강 (2026-12-18, 조작 페이지)
+     1) 손을 안 뗐는데 터치 캡처가 풀려도 획이 끊기지 않는다 — window에서 move를 계속 받아
+        같은 획을 이어 그리고, 빠른 손놀림은 coalesced 이벤트 + 중간 점 보간으로 잇는다.
+     2) 한 손가락으로 0.25초 넘게 그리는 중에는 다른 손가락·손바닥(접촉면 >48px)이 닿아도
+        핀치/획 취소로 넘어가지 않고 그리던 획을 그대로 이어 간다.
+   ══════════════════════════════════════════════════════════════════════════════ */
+(function () {
+  'use strict';
+  if (typeof drawCv === 'undefined' || typeof D === 'undefined' || typeof PTR === 'undefined') return;
+
+  var PALM_PX = 48;       // 접촉면(가로·세로 중 큰 값)이 이보다 크면 손바닥으로 본다
+  var GRACE_MS = 250;     // 이만큼 그린 뒤에는 다른 손가락이 닿아도 핀치로 넘어가지 않는다
+  var P = { active: false, id: null, start: 0, dropped: 0, resumed: 0, palmBlocked: 0, multiBlocked: 0, moves: 0, segments: 0 };
+  function now() { return performance.now(); }
+  function contactSize(e) { return Math.max(e.width || 0, e.height || 0); }
+
+  window.__drawGuard = {
+    onDown: function (e) {
+      var isPalm = contactSize(e) > PALM_PX;
+      var drawingOther = P.active && P.id !== null && P.id !== e.pointerId;
+      if (isPalm) {
+        P.palmBlocked++;
+        return true;                       // 손바닥은 그리기 시작·핀치·버튼 누름 어느 것도 하지 않는다
+      }
+      if (drawingOther && (now() - P.start) >= GRACE_MS) {
+        P.multiBlocked++;                  // 그리던 획 유지 — 핀치 시작(cancelStroke)도 막는다
+        return true;
+      }
+      return false;
+    }
+  };
+
+  /* 엔진의 drawCv pointerdown이 획을 시작한 직후(같은 요소, 나중 등록) 시작 시각을 남긴다 */
+  drawCv.addEventListener('pointerdown', function (e) {
+    if (D.drawing && D.pointerId === e.pointerId && APP.mode === 'draw') {
+      P.active = true; P.id = e.pointerId; P.start = now();
+      D.strokeStart = P.start;
+      try { drawCv.setPointerCapture(e.pointerId); } catch (err) {}
+    }
+  });
+
+  /* 엔진의 window pointerdown(핀치 시작 등)이 먼저 돌고 나서, 핀치로 넘어갔으면 이 획 추적은 놓는다 */
+  window.addEventListener('pointerdown', function () {
+    if (typeof pinchLock !== 'undefined' && pinchLock) { P.active = false; P.id = null; }
+  }, true);
+
+  function toLocal(e) {
+    var r = drawCv.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+  function drawTo(p) {
+    if (!D.last) { D.last = p; try { dot(p); } catch (err) {} return; }
+    var last = D.last;
+    var dx = p.x - last.x, dy = p.y - last.y;
+    var dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist < 0.01) return;
+    var w = brush.eraser ? brush.size * 1.8 : brush.size;
+    var step = Math.max(4, Math.min(10, w * 0.5));       // 빠른 손놀림 중간 점 보간
+    var n = Math.max(1, Math.ceil(dist / step));
+    for (var i = 1; i <= n; i++) { strokeTo({ x: last.x + dx * i / n, y: last.y + dy * i / n }); P.segments++; }
+  }
+  function pointsOf(e) {
+    try {
+      if (typeof e.getCoalescedEvents === 'function') {
+        var cs = e.getCoalescedEvents();
+        if (cs && cs.length) return cs;
+      }
+    } catch (err) {}
+    return [e];
+  }
+
+  /* 캡처가 풀려 move가 다른 요소로 가도 window에서 계속 받아 같은 획을 이어 그린다 */
+  window.addEventListener('pointermove', function (e) {
+    if (!P.active || e.pointerId !== P.id || APP.mode !== 'draw') return;
+    if (typeof pinchLock !== 'undefined' && pinchLock) { P.active = false; P.id = null; return; }
+    if (e.cancelable) e.preventDefault();
+    P.moves++;
+    if (!D.drawing || D.pointerId !== P.id) {
+      D.drawing = true; D.pointerId = P.id; P.resumed++;   // 캡처가 풀리며 엔진이 닫았어도 이어서 그린다
+    }
+    if (e.pointerType === 'touch') { try { drawCv.setPointerCapture(e.pointerId); } catch (err) {} }
+    var pts = pointsOf(e);
+    for (var i = 0; i < pts.length; i++) drawTo(toLocal(pts[i]));
+    if (e.stopPropagation) e.stopPropagation();            // 엔진의 drawCv move와 겹쳐 그리지 않게
+  }, { capture: true, passive: false });
+
+  /* 손을 떼면 어디서 떼든 획을 끝낸다 */
+  function finish(e) {
+    if (!P.active || e.pointerId !== P.id) return;
+    if (D.drawing && D.pointerId === P.id) {
+      try { endStroke(e); } catch (err) { D.drawing = false; D.pointerId = null; try { scheduleDoodleSave(); } catch (x) {} }
+    }
+    P.active = false; P.id = null;
+  }
+  window.addEventListener('pointerup', finish, true);
+  window.addEventListener('pointercancel', finish, true);
+
+  /* 진짜 손을 떼기 전에 capture만 풀린 경우에는 엔진이 획을 닫지 않게 막는다 */
+  window.addEventListener('lostpointercapture', function (e) {
+    if (P.active && e.pointerId === P.id && D.drawing && D.pointerId === P.id) {
+      P.dropped++;
+      e.stopPropagation();
+    }
+  }, true);
+
+  window.__drawPatch = {
+    get state() {
+      return { active: P.active, id: P.id, dropped: P.dropped, resumed: P.resumed,
+               palmBlocked: P.palmBlocked, multiBlocked: P.multiBlocked,
+               moves: P.moves, segments: P.segments,
+               graceMs: GRACE_MS, palmPx: PALM_PX, drawing: !!D.drawing,
+               pointerId: D.pointerId, strokeStart: D.strokeStart || 0,
+               camS: CAM ? CAM.s : null, pinchLock: !!pinchLock };
+    }
   };
 })();
 
